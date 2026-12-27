@@ -2,7 +2,7 @@ name: Sync OSCam with Streamboard
 
 on:
   schedule:
-    - cron: "23,38,53 * * * *"
+    - cron: "8,38 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -19,18 +19,6 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - name: Checkout automation repository
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-
-      - name: Configure Git
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
       - name: Synchronize target repository
         env:
           GH_TOKEN: ${{ secrets.OSCAM_SYNC_TOKEN }}
@@ -43,35 +31,87 @@ jobs:
             exit 1
           fi
 
-          # Token nicht in der gespeicherten Remote-URL hinterlegen.
-          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)" \
-            clone https://github.com/speedy005/oscam-git.git target
-
-          cd target
+          # Prepare scoped authentication and mask encoded credentials.
+          AUTH_VALUE="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+          printf '::add-mask::%s\n' "$AUTH_VALUE"
           unset GH_TOKEN
 
-          git remote add upstream https://git.streamboard.tv/common/oscam.git
-          git fetch --no-tags upstream master
+          github_git() {
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH_VALUE" \
+            git "$@"
+          }
 
-          UPSTREAM_COMMIT="$(git rev-parse upstream/master)"
-          echo "Streamboard commit: $UPSTREAM_COMMIT"
+          # Initialize an isolated repository without checkout.
+          git init --bare --quiet --template= target.git
+          cd target.git
 
-          # Prüfen, ob der Upstream-Commit vorhanden ist.
-          git cat-file -e "${UPSTREAM_COMMIT}^{commit}"
+          git remote add origin https://github.com/speedy005/oscam-git.git
+          git remote add upstream https://git.streamboard.info/common/oscam.git
 
-          git checkout -B master "$UPSTREAM_COMMIT"
+          # Fetch both complete histories.
+          github_git fetch --no-tags origin \
+            refs/heads/master:refs/remotes/origin/master
 
-          # Authentifizierung nur für diesen Push verwenden.
-          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${{ secrets.OSCAM_SYNC_TOKEN }}" | base64 -w 0)"
-          git -c http.extraheader="$AUTH_HEADER" push --force origin master
-          unset AUTH_HEADER
+          git fetch --no-tags upstream \
+            refs/heads/master:refs/remotes/upstream/master
 
-          git fetch --no-tags origin master
-          LOCAL_COMMIT="$(git rev-parse origin/master)"
+          OLD="$(git rev-parse origin/master)"
+          NEW="$(git rev-parse upstream/master)"
 
-          if [ "$LOCAL_COMMIT" != "$UPSTREAM_COMMIT" ]; then
-            echo "::error::GitHub master does not match Streamboard master."
+          git cat-file -e "${OLD}^{commit}"
+          git cat-file -e "${NEW}^{commit}"
+
+          echo "=========================================="
+          echo "OSCam synchronization"
+          echo "=========================================="
+          echo "GitHub commit:      $OLD"
+          echo "Streamboard commit: $NEW"
+
+          # Nothing to update.
+          if [ "$OLD" = "$NEW" ]; then
+            echo "Already synchronized."
+          else
+
+            # Never overwrite divergent history.
+            if ! git merge-base --is-ancestor "$OLD" "$NEW"; then
+              echo "::error::History diverged. Manual review required."
+              echo "Common ancestor:"
+              git merge-base "$OLD" "$NEW" || true
+              echo "GitHub-only / Streamboard-only commits:"
+              git rev-list --left-right --count "$OLD...$NEW"
+              echo "Automatic synchronization blocked."
+              echo "No force push performed."
+              exit 1
+            fi
+
+            # Protect GitHub configuration.
+            if ! git diff --quiet "$OLD" "$NEW" -- .github; then
+              echo "::error::GitHub configuration changed. Manual review required."
+              exit 1
+            fi
+
+            echo "Fast-forward update verified."
+            echo "Synchronizing GitHub master..."
+
+            # Normal push only. Never force.
+            github_git push origin "${NEW}:refs/heads/master"
+          fi
+
+          # Verify the actual remote commit.
+          REMOTE_REF="$(github_git ls-remote --exit-code origin refs/heads/master)"
+          REMOTE_COMMIT="$(printf '%s\n' "$REMOTE_REF" | cut -f1)"
+
+          unset AUTH_VALUE
+
+          if [ "$REMOTE_COMMIT" != "$NEW" ]; then
+            echo "::error::GitHub master does not match the fetched Streamboard commit."
             exit 1
           fi
 
-          echo "Synchronization successful: $LOCAL_COMMIT"
+          echo "=========================================="
+          echo "Synchronization successful"
+          echo "Verified commit: $REMOTE_COMMIT"
+          echo "Forced update: NO"
+          echo "=========================================="
