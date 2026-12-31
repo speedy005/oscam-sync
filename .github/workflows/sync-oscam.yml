@@ -3,6 +3,7 @@ name: Sync OSCam with Streamboard
 on:
   schedule:
     - cron: "8,38 * * * *"
+    - cron: "23,53 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -50,11 +51,20 @@ jobs:
           git remote add origin https://github.com/speedy005/oscam-git.git
           git remote add upstream https://git.streamboard.info/common/oscam.git
 
+          retry_read() {
+            local delay
+            for delay in 3 10; do
+              "$@" && return 0
+              sleep "$delay"
+            done
+            "$@"
+          }
+          export GIT_TERMINAL_PROMPT=0
           # Fetch both complete histories.
-          github_git fetch --no-tags origin \
+          retry_read github_git fetch --no-tags origin \
             refs/heads/master:refs/remotes/origin/master
 
-          git fetch --no-tags upstream \
+          retry_read git fetch --no-tags upstream \
             refs/heads/master:refs/remotes/upstream/master
 
           OLD="$(git rev-parse origin/master)"
@@ -95,14 +105,17 @@ jobs:
             echo "Fast-forward update verified."
             echo "Synchronizing GitHub master..."
 
+            [[ "$(retry_read git ls-remote --exit-code upstream refs/heads/master)" == "$NEW"$'\trefs/heads/master' ]]
+            [[ "$(retry_read github_git ls-remote --exit-code origin refs/heads/master)" == "$OLD"$'\trefs/heads/master' ]]
             # Normal push only. Never force.
             github_git push origin "${NEW}:refs/heads/master"
           fi
 
           # Verify the actual remote commit.
-          REMOTE_REF="$(github_git ls-remote --exit-code origin refs/heads/master)"
+          REMOTE_REF="$(retry_read github_git ls-remote --exit-code origin refs/heads/master)"
           REMOTE_COMMIT="$(printf '%s\n' "$REMOTE_REF" | cut -f1)"
 
+          [[ "$(retry_read git ls-remote --exit-code upstream refs/heads/master)" == "$NEW"$'\trefs/heads/master' ]]
           unset AUTH_VALUE
 
           if [ "$REMOTE_COMMIT" != "$NEW" ]; then
