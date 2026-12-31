@@ -1,0 +1,82 @@
+name: OSCam chain health
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '4,34 * * * *'
+permissions: {}
+jobs:
+  health:
+    if: github.repository == 'speedy005/oscam-sync' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check public references and recent runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'ENDPY'
+          """Public read-only monitor, no tokens or write actions."""
+          import datetime as dt,json,os,re,subprocess,time,urllib.request
+          def fetch(repo,path):
+              url='https://api.github.com/repos/speedy005/'+repo+'/'+path
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url,timeout=18) as res:return json.load(res)
+                  except Exception:
+                      if attempt==2:raise RuntimeError('GET fehlgeschlagen '+repo+'/'+path)
+                      time.sleep(3)
+          def ensure(cond,message):
+              if not cond: raise RuntimeError(message)
+          def tip(r,b='master'):
+              return fetch(r,'git/ref/heads/'+b)['object']['sha']
+          def recent(r,w,limit):
+              rows=fetch(r,'actions/workflows/'+w+'/runs?branch=master&per_page=30')['workflow_runs']
+              latest=next((x for x in rows if x['status']=='completed'),None)
+              ensure(latest and latest['conclusion']=='success','Kein aktueller Erfolg '+w)
+              age=(dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(latest['updated_at'])).total_seconds()/60
+              ensure(0<=age<=limit,'Letzter Erfolg vor '+str(int(age))+' min')
+              return latest['html_url']
+          def alignment(r):
+              h=tip(r,'oscam-gitlab')
+              ensure(h==tip('oscam-git'),'Tracking abweichend')
+              base=tip(r)
+              delta=fetch(r,'compare/'+base+'...'+h)
+              prs=fetch(r,'pulls?head=speedy005%3Aoscam-gitlab&state=open')
+              if not delta['ahead_by']:
+                  ensure(not prs,'PR nach Integration noch offen')
+                  return 'integriert'
+              ensure(len(prs)==1,'Upstream-PR fehlt oder mehrdeutig')
+              p=prs[0]
+              ensure(p['head']['repo']['full_name']=='speedy005/'+r and p['head']['sha']==h and p['base']['ref']=='master' and p['base']['sha']==base and not p['auto_merge'] and p['user']['id']==67871007,'PR prüfen')
+              return p['html_url']
+          def patch(r):
+              h=tip(r)
+              files=fetch(r,'commits/'+h)['files']
+              ensure(0<len(files)<300,'Master-Diff prüfen')
+              runs=fetch(r,'actions/workflows/create-patch.yml/runs?branch=master&per_page=10')['workflow_runs']
+              ensure(runs and runs[0]['conclusion']=='success','Patchlauf fehlt, läuft oder fehlgeschlagen')
+              if any(not f['filename'].startswith('.github/') or not f.get('previous_filename','.github/').startswith('.github/') for f in files):
+                  ensure(any(a['head_sha']==h and a['conclusion']=='success' for a in runs),'Patchlauf für Master fehlt')
+              return runs[0]['html_url']
+          def upstream():
+              value=subprocess.check_output(['git','ls-remote','--exit-code','https://git.streamboard.info/common/oscam.git','refs/heads/master'],timeout=30).decode().split()
+              ensure(len(value)==2 and re.fullmatch('[a-f0-9]{40}',value[0]) and value[1]=='refs/heads/master' and value[0]==tip('oscam-git'),'Spiegel weicht von Streamboard ab')
+              return value[0]
+          def main():
+              report={}; errors=[]
+              def record(label,func):
+                  try:report[label]=func()
+                  except Exception as e:
+                      errors.append(label)
+                      report[label]=str(e)
+                      print('::error::'+label+' prüfen')
+              record('Streamboard',upstream)
+              record('Spiegel',lambda:recent('oscam-sync','sync-oscam.yml',90))
+              for r in ['oscam-emu-new','oscam-emu-803']:
+                  record(r+' Sync',lambda:recent(r,'sync-gitlab.yml',45))
+                  record(r+' PR',lambda:alignment(r))
+                  record(r+' Patch',lambda:patch(r))
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write('### Synchronisierung\n```json\n'+json.dumps(report,indent=2)+'\n```\n')
+              return int(bool(errors))
+          if __name__=='__main__':raise SystemExit(main())
+          ENDPY
