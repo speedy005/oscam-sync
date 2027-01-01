@@ -73,12 +73,17 @@ jobs:
           def tip(r,b='master'):
               return fetch(r,'git/ref/heads/'+b)['object']['sha']
           def recent(r,w,limit):
-              rows=fetch(r,'actions/workflows/'+w+'/runs?branch=master&per_page=30')['workflow_runs']
-              latest=next((x for x in rows if x['status']=='completed'),None)
+              rows=fetch(r,'actions/workflows/'+w+'/runs?branch=master&event=schedule&per_page=30')['workflow_runs']
+              latest=next((x for x in rows if x['event']=='schedule' and x['head_branch']=='master' and (x['status']=='completed' or x['run_attempt']>1)),None)
               ensure(latest,'Kein abgeschlossener Lauf '+w)
+              ensure(latest['run_attempt']==1,f"Lauf {latest['id']}: Wiederholung ist kein Automatiknachweis")
               ensure(latest['conclusion']=='success',f"{w} Lauf {latest['id']}: {latest['conclusion']}")
               age=(dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(latest['updated_at'])).total_seconds()/60
               ensure(0<=age<=limit,f"Lauf {latest['id']} vor {age:.1f} min, Grenze {limit} min")
+              if age>45:
+                  warning=f"{r} {w}: letzter Zeitplanerfolg {latest['id']} vor {age:.1f} min, Grenze {limit} min"
+                  print('::warning::'+warning)
+                  return warning+' '+latest['html_url']
               return latest['html_url']
           def verify_base(r,p,base):
               cached=p['base']['sha']
@@ -175,7 +180,7 @@ jobs:
               record('Streamboard',upstream)
               record('Spiegel',lambda:recent('oscam-sync','sync-oscam.yml',90))
               for r in ['oscam-emu-new','oscam-emu-803']:
-                  record(r+' Sync',lambda:recent(r,'sync-gitlab.yml',45))
+                  record(r+' Sync',lambda:recent(r,'sync-gitlab.yml',90))
                   record(r+' PR',lambda:alignment(r))
                   record(r+' Patch',lambda:patch(r))
               report={'Sicherheitssperren':policy,'Patch-Reviewstopps':reviews,'Schutzverstöße':violations,'Technische Fehler':errors,'Prüfergebnisse':report}
