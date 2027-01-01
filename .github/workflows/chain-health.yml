@@ -7,26 +7,67 @@ permissions: {}
 jobs:
   health:
     if: github.repository == 'speedy005/oscam-sync' && github.ref == 'refs/heads/master'
+    permissions:
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Check public references and recent runs
+        env:
+          LOCAL_READ: ${{ github.token }}
+          EXTERNAL_READ: ${{ secrets.CHAIN_HEALTH_READ }}
         shell: bash
         run: |
           set -euo pipefail
           python3 -I -B - <<'ENDPY'
-          """Public read-only monitor, no tokens or write actions."""
-          import datetime as dt,json,os,re,subprocess,time,urllib.request
+          import datetime as dt,json,os,re,subprocess,time,urllib.request,urllib.error
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          client=urllib.request.build_opener(NoRedirect())
+          tokens={k:os.environ.pop(k,'') for k in ('LOCAL_READ','EXTERNAL_READ')}
+          paused={}
+          immutable={}
           def fetch(repo,path):
-              url='https://api.github.com/repos/speedy005/'+repo+'/'+path
+              if repo=='oscam-sync' and path.startswith('actions/'):
+                  scope='LOCAL_READ'
+              elif repo in ('oscam-git','oscam-emu-new','oscam-emu-803'):
+                  scope='EXTERNAL_READ'
+              else:raise RuntimeError('Unzulässiges API-Ziel')
+              if not tokens[scope]:raise RuntimeError('Lesetoken fehlt: '+scope)
+              if scope in paused:raise RuntimeError('API pausiert: '+paused[scope])
+              key=(repo,path)
+              if key in immutable:return immutable[key]
+              req=urllib.request.Request('https://api.github.com/repos/speedy005/'+repo+'/'+path,
+                  headers={'Authorization':'Bearer '+tokens[scope],'Accept':'application/vnd.github+json'},method='GET')
               for attempt in range(3):
                   try:
-                      with urllib.request.urlopen(url,timeout=18) as res:return json.load(res)
-                  except Exception as exc:
-                      if attempt==2:
-                          code=getattr(exc,'code',type(exc).__name__)
-                          raise RuntimeError(f'GET {repo}/{path} ({code})') from exc
-                      time.sleep(3)
+                      with client.open(req,timeout=18) as res:result=json.load(res)
+                      if re.fullmatch('commits/[a-f0-9]{40}',path):immutable[key]=result
+                      return result
+                  except urllib.error.HTTPError as e:
+                      if e.code in (500,502,503,504) and attempt<2 and not e.headers.get('Retry-After'):
+                          time.sleep(2**attempt);continue
+                      def number(name):
+                          value=e.headers.get(name,'')
+                          return value if re.fullmatch('[0-9]{1,14}',value) else '?'
+                      left=number('X-RateLimit-Remaining')
+                      wait=number('Retry-After')
+                      reset=number('X-RateLimit-Reset')
+                      body=e.read(8192).lower()
+                      reason='HTTP_ERROR'
+                      if e.code==401:reason='AUTH_INVALID'
+                      elif e.code in (403,429):
+                          if left=='0':reason='RATE_PRIMARY'
+                          elif b'secondary rate limit' in body or b'abuse detection' in body:reason='RATE_SECONDARY'
+                          elif e.code==429 or wait!='?' or b'rate limit exceeded' in body:reason='RATE_LIMIT'
+                          elif b'resource not accessible' in body or b'insufficient permission' in body:reason='ACCESS_DENIED'
+                          else:reason='FORBIDDEN_UNCLASSIFIED'
+                      msg=f'{reason} HTTP {e.code} {scope} GET {repo}/{path} remaining={left} reset={reset} retry_after={wait}'
+                      if reason.startswith('RATE_') or e.code==401:paused[scope]=msg
+                      raise RuntimeError(msg) from None
+                  except (urllib.error.URLError,TimeoutError):
+                      if attempt==2:raise RuntimeError('Netzwerkfehler '+repo+'/'+path) from None
+                      time.sleep(2**attempt)
           def ensure(cond,message):
               if not cond: raise RuntimeError(message)
           def tip(r,b='master'):
@@ -95,6 +136,7 @@ jobs:
                   print(f'::notice::{r} {state}')
                   return state+' '+p['html_url']
               return p['html_url']
+          class ReviewStop(RuntimeError):pass
           def patch(r):
               h=tip(r)
               files=fetch(r,'commits/'+h)['files']
@@ -102,6 +144,11 @@ jobs:
               runs=fetch(r,'actions/workflows/create-patch.yml/runs?branch=master&per_page=10')['workflow_runs']
               ensure(runs,'Kein Patchlauf auf master')
               last=runs[0]
+              # Draft-Folge/Zeitplan-Ergebnis.txt records these two original review stops.
+              known={'oscam-emu-803':53035616171,'oscam-emu-new':53035930288}
+              if (last['id']==known[r] and last.get('run_attempt')==1 and
+                  last['status']=='completed' and last['conclusion']=='failure'):
+                  raise ReviewStop(f"Historischer Review-Stopp {last['id']}: Upstream nicht integriert. Kein Patch-Erfolg.")
               ensure(last['conclusion']=='success',f"Patchlauf {last['id']}: {last['status']} / {last['conclusion']}")
               if any(not f['filename'].startswith('.github/') or not f.get('previous_filename','.github/').startswith('.github/') for f in files):
                   ensure(any(a['head_sha']==h and a['conclusion']=='success' for a in runs),'Patchlauf für Master fehlt')
@@ -113,21 +160,26 @@ jobs:
           def main():
               policy='SICHERHEITSSPERRE: r12102 und r12104 ohne Patchfreigabe. Phase 6B gesperrt.'
               print('::notice::'+policy)
-              report={'Freigabestatus':policy}; errors=[]
+              report={}; errors={}; violations={}; reviews={}
               def record(label,func):
                   try:report[label]=func()
+                  except ReviewStop as stop:
+                      reviews[label]=str(stop)
+                      print(f'::warning::REVIEW_STOP {label}: {stop}')
                   except Exception as e:
-                      errors.append(label)
-                      report[label]=str(e)
+                      category=violations if str(e).startswith('SICHERHEITSSPERRE:') else errors
+                      category[label]=str(e)
                       detail=str(e).replace('%','%25').replace('\r','%0D').replace('\n','%0A')
-                      print(f'::error::{label}: {type(e).__name__}: {detail}')
+                      kind='SCHUTZVERSTOSS' if category is violations else 'TECHNIK'
+                      print(f'::error::{kind} {label}: {type(e).__name__}: {detail}')
               record('Streamboard',upstream)
               record('Spiegel',lambda:recent('oscam-sync','sync-oscam.yml',90))
               for r in ['oscam-emu-new','oscam-emu-803']:
                   record(r+' Sync',lambda:recent(r,'sync-gitlab.yml',45))
                   record(r+' PR',lambda:alignment(r))
                   record(r+' Patch',lambda:patch(r))
+              report={'Sicherheitssperren':policy,'Patch-Reviewstopps':reviews,'Schutzverstöße':violations,'Technische Fehler':errors,'Prüfergebnisse':report}
               with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write('### Synchronisierung\n```json\n'+json.dumps(report,indent=2)+'\n```\n')
-              return int(bool(errors))
+              return int(bool(errors or violations or reviews))
           if __name__=='__main__':raise SystemExit(main())
           ENDPY
