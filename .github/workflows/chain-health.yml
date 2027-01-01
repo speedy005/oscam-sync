@@ -22,8 +22,10 @@ jobs:
               for attempt in range(3):
                   try:
                       with urllib.request.urlopen(url,timeout=18) as res:return json.load(res)
-                  except Exception:
-                      if attempt==2:raise RuntimeError('GET fehlgeschlagen '+repo+'/'+path)
+                  except Exception as exc:
+                      if attempt==2:
+                          code=getattr(exc,'code',type(exc).__name__)
+                          raise RuntimeError(f'GET {repo}/{path} ({code})') from exc
                       time.sleep(3)
           def ensure(cond,message):
               if not cond: raise RuntimeError(message)
@@ -32,29 +34,75 @@ jobs:
           def recent(r,w,limit):
               rows=fetch(r,'actions/workflows/'+w+'/runs?branch=master&per_page=30')['workflow_runs']
               latest=next((x for x in rows if x['status']=='completed'),None)
-              ensure(latest and latest['conclusion']=='success','Kein aktueller Erfolg '+w)
+              ensure(latest,'Kein abgeschlossener Lauf '+w)
+              ensure(latest['conclusion']=='success',f"{w} Lauf {latest['id']}: {latest['conclusion']}")
               age=(dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(latest['updated_at'])).total_seconds()/60
-              ensure(0<=age<=limit,'Letzter Erfolg vor '+str(int(age))+' min')
+              ensure(0<=age<=limit,f"Lauf {latest['id']} vor {age:.1f} min, Grenze {limit} min")
               return latest['html_url']
+          def verify_base(r,p,base):
+              cached=p['base']['sha']
+              ensure(re.fullmatch('[0-9a-f]{40}',cached),'Ungültige PR-Basis')
+              if cached==base:return
+              # Only the two known drafts and workflow-only ancestry, never arbitrary stale bases.
+              identity={'oscam-emu-new':(19,6168732588),'oscam-emu-803':(6,6168741233)}
+              ensure(p['draft'] is True and (p['number'],p['id'])==identity[r],'Unbekannter Draft bei abweichender Basis')
+              diff=fetch(r,'compare/'+cached+'...'+base)
+              ensure(diff['status']=='ahead' and diff['base_commit']['sha']==cached and
+                     diff['merge_base_commit']['sha']==cached and diff['commits'][-1]['sha']==base,
+                     'PR-Basis ist kein bestätigter Vorfahr')
+              allowed={'.github/workflows/'+f+'.yml' for f in ('sync-gitlab','phase6-observe','create-patch')}
+              cursor=base
+              for _ in range(8):
+                  if cursor==cached:break
+                  row=fetch(r,'commits/'+cursor)
+                  files=row['files']
+                  ensure(row['sha']==cursor and 0<len(files)<=3 and
+                         all(f['status']=='modified' and f['filename'] in allowed for f in files),
+                         'Nicht bestätigte Workflow-Differenz '+cursor)
+                  cursor=row['parents'][0]['sha']
+              ensure(cursor==cached,'PR-Basis außerhalb geprüfter Master-Historie')
+              print(f'{r}: Workflow-Differenz {cached}..{base} bestätigt')
+          blocked={'5e05f4d56183ebbc85345e7c6ab5fe7648f4309f':'r12102',
+                   'd94032c64fc202d2d80a48a2408f43df728df811':'r12104'}
           def alignment(r):
               h=tip(r,'oscam-gitlab')
-              ensure(h==tip('oscam-git'),'Tracking abweichend')
+              mirror=tip('oscam-git')
+              ensure(h==mirror,f'Tracking {h} weicht vom Spiegel {mirror} ab')
               base=tip(r)
               delta=fetch(r,'compare/'+base+'...'+h)
               prs=fetch(r,'pulls?head=speedy005%3Aoscam-gitlab&state=open')
+              if h in blocked:
+                  ensure(delta['ahead_by']>0 and delta['status'] in ('ahead','diverged'),
+                         'SICHERHEITSSPERRE: Integration prüfen '+blocked[h])
+                  ensure(len(prs)==1 and prs[0]['draft'] is True and
+                         (prs[0]['number'],prs[0]['id'])=={'oscam-emu-new':(19,6168732588),'oscam-emu-803':(6,6168741233)}[r],
+                         'SICHERHEITSSPERRE: erwarteter Draft fehlt '+blocked[h])
               if not delta['ahead_by']:
                   ensure(not prs,'PR nach Integration noch offen')
                   return 'integriert'
               ensure(len(prs)==1,'Upstream-PR fehlt oder mehrdeutig')
               p=prs[0]
-              ensure(p['head']['repo']['full_name']=='speedy005/'+r and p['head']['sha']==h and p['base']['ref']=='master' and p['base']['sha']==base and not p['auto_merge'] and p['user']['id']==67871007,'PR prüfen')
+              name='speedy005/'+r
+              ensure(p['state']=='open' and p['head']['repo']['full_name']==name and
+                     p['head']['ref']=='oscam-gitlab' and p['head']['sha']==h and
+                     p['base']['repo']['full_name']==name and p['base']['ref']=='master' and
+                     p['auto_merge'] is None and p['user']['id']==67871007,'PR-Identität, Zweige oder Auto-Merge')
+              verify_base(r,p,base)
+              ensure(tip(r)==base and tip(r,'oscam-gitlab')==h and tip('oscam-git')==mirror,
+                     'Referenzen während der PR-Prüfung geändert')
+              if h in blocked:
+                  state=f"SICHERHEITSSPERRE {blocked[h]}: Draft, keine Patchfreigabe"
+                  print(f'::notice::{r} {state}')
+                  return state+' '+p['html_url']
               return p['html_url']
           def patch(r):
               h=tip(r)
               files=fetch(r,'commits/'+h)['files']
               ensure(0<len(files)<300,'Master-Diff prüfen')
               runs=fetch(r,'actions/workflows/create-patch.yml/runs?branch=master&per_page=10')['workflow_runs']
-              ensure(runs and runs[0]['conclusion']=='success','Patchlauf fehlt, läuft oder fehlgeschlagen')
+              ensure(runs,'Kein Patchlauf auf master')
+              last=runs[0]
+              ensure(last['conclusion']=='success',f"Patchlauf {last['id']}: {last['status']} / {last['conclusion']}")
               if any(not f['filename'].startswith('.github/') or not f.get('previous_filename','.github/').startswith('.github/') for f in files):
                   ensure(any(a['head_sha']==h and a['conclusion']=='success' for a in runs),'Patchlauf für Master fehlt')
               return runs[0]['html_url']
@@ -63,13 +111,16 @@ jobs:
               ensure(len(value)==2 and re.fullmatch('[a-f0-9]{40}',value[0]) and value[1]=='refs/heads/master' and value[0]==tip('oscam-git'),'Spiegel weicht von Streamboard ab')
               return value[0]
           def main():
-              report={}; errors=[]
+              policy='SICHERHEITSSPERRE: r12102 und r12104 ohne Patchfreigabe. Phase 6B gesperrt.'
+              print('::notice::'+policy)
+              report={'Freigabestatus':policy}; errors=[]
               def record(label,func):
                   try:report[label]=func()
                   except Exception as e:
                       errors.append(label)
                       report[label]=str(e)
-                      print('::error::'+label+' prüfen')
+                      detail=str(e).replace('%','%25').replace('\r','%0D').replace('\n','%0A')
+                      print(f'::error::{label}: {type(e).__name__}: {detail}')
               record('Streamboard',upstream)
               record('Spiegel',lambda:recent('oscam-sync','sync-oscam.yml',90))
               for r in ['oscam-emu-new','oscam-emu-803']:
